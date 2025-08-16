@@ -2,12 +2,12 @@ import express, { Request, Response } from 'express';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { users, thappads, notifications, userDevices, friends } from './schema';
-import { eq, and, desc, or, ne } from 'drizzle-orm';
+import { eq, and, desc, or, ne, isNotNull } from 'drizzle-orm';
 import PushNotificationService from './pushNotificationService';
 
 const router = express.Router();
 
-// Database connection helper
+// Database connection helper 
 const getDbConnection = () => {
     const client = createClient({
         url: process.env.TURSO_DATABASE_URL!,
@@ -44,28 +44,43 @@ router.post('/register', async (req: Request, res: Response) => {
             name, 
             email, 
             password, // In production, hash this password!
-            expoPushToken: expoPushToken || null,
+            expoPushToken: expoPushToken || null, // Store OneSignal player ID if provided
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
         }).returning();
         
-        // If expo push token provided, save device info
-        if (expoPushToken && PushNotificationService.validateFCMToken(expoPushToken)) {
+        // If push token provided, save device info and set up OneSignal external user ID
+        if (expoPushToken && PushNotificationService.validateOneSignalToken(expoPushToken)) {
+            // Store device information
             await db.insert(userDevices).values({
                 userId: newUser[0].id,
-                expoPushToken,
-                deviceInfo: JSON.stringify({}),
+                expoPushToken, // Store OneSignal player ID (subscription ID)
+                deviceInfo: JSON.stringify({ 
+                    platform: 'OneSignal',
+                    registeredAt: new Date().toISOString(),
+                    externalUserId: newUser[0].id.toString()
+                }),
                 isActive: 1,
                 createdAt: new Date().toISOString(),
                 updatedAt: new Date().toISOString()
             });
+            
+            // Important: The client should call OneSignal.login(userId.toString()) 
+            // after registration to link the player ID with the external user ID
+            console.log(`📝 User ${newUser[0].id} registered with OneSignal player ID: ${expoPushToken}`);
+            console.log(`📱 Client should call: OneSignal.login("${newUser[0].id}")`);
         }
         
         const { password: _, ...userWithoutPassword } = newUser[0];
         res.status(201).json({ 
             success: true, 
             message: 'User registered successfully',
-            data: userWithoutPassword 
+            data: {
+                ...userWithoutPassword,
+                // Provide the external user ID for OneSignal client setup
+                oneSignalExternalUserId: newUser[0].id.toString(),
+                oneSignalInstructions: 'Call OneSignal.login(userId) on the client after registration'
+            }
         });
     } catch (err) {
         console.error('Registration error:', err);
@@ -102,44 +117,65 @@ router.post('/login', async (req: Request, res: Response) => {
             });
         }
         
-        // Update user's push token if provided
-        if (expoPushToken && PushNotificationService.validateFCMToken(expoPushToken)) {
-            await db.update(users)
-                .set({ 
-                    expoPushToken,
-                    updatedAt: new Date().toISOString()
-                })
-                .where(eq(users.id, user[0].id));
+        // Update last login time and OneSignal token if provided
+        const updateData: any = { 
+            updatedAt: new Date().toISOString()
+        };
+        
+        // If new OneSignal token provided, update it
+        if (expoPushToken && PushNotificationService.validateOneSignalToken(expoPushToken)) {
+            updateData.expoPushToken = expoPushToken;
             
             // Update or create device record
             const existingDevice = await db.select().from(userDevices)
-                .where(and(eq(userDevices.userId, user[0].id), eq(userDevices.expoPushToken, expoPushToken)))
+                .where(eq(userDevices.userId, user[0].id))
                 .limit(1);
             
             if (existingDevice.length === 0) {
+                // Create new device record
                 await db.insert(userDevices).values({
                     userId: user[0].id,
                     expoPushToken,
-                    deviceInfo: JSON.stringify({ lastLogin: new Date().toISOString() }),
+                    deviceInfo: JSON.stringify({ 
+                        platform: 'OneSignal',
+                        lastLogin: new Date().toISOString(),
+                        externalUserId: user[0].id.toString()
+                    }),
                     isActive: 1,
                     createdAt: new Date().toISOString(),
                     updatedAt: new Date().toISOString()
                 });
             } else {
+                // Update existing device record
                 await db.update(userDevices)
                     .set({ 
+                        expoPushToken,
                         isActive: 1,
                         updatedAt: new Date().toISOString()
                     })
                     .where(eq(userDevices.id, existingDevice[0].id));
             }
+            
+            console.log(`🔄 User ${user[0].id} login - OneSignal player ID updated: ${expoPushToken}`);
         }
         
+        await db.update(users)
+            .set(updateData)
+            .where(eq(users.id, user[0].id));
+
+        // IMPORTANT: Client should call OneSignal.login(userId) after successful login
+        // This sets the external user ID for proper notification targeting
+
         const { password: _, ...userWithoutPassword } = user[0];
         res.status(200).json({ 
             success: true, 
             message: 'Login successful',
-            data: { ...userWithoutPassword, expoPushToken } 
+            data: { 
+                ...userWithoutPassword,
+                // Include user ID for OneSignal external user ID login
+                oneSignalExternalUserId: user[0].id.toString(),
+                oneSignalInstructions: 'Call OneSignal.login(userId) on the client after login to link external user ID'
+            }
         });
     } catch (err) {
         console.error('Login error:', err);
@@ -242,18 +278,23 @@ router.post('/send-thappad', async (req: Request, res: Response) => {
             createdAt: new Date().toISOString()
         });
         
-        // Send push notification if receiver has a push token
+        // Send push notification using external user ID targeting
         let notificationSent = false;
-        if (receiver[0].expoPushToken) {
-            notificationSent = await PushNotificationService.sendCustomThappadNotification(
-                receiver[0].expoPushToken,
-                sender[0].name,
-                title,
-                message || `${title} from ${sender[0].name}`,
-                newThappad[0].id,
-                senderId
-            );
-        }
+        
+        // Always attempt to send notification using external user ID (user's database ID)
+        console.log(`🔔 Attempting to send thappad notification to user ID ${receiverId} using external user ID targeting`);
+        
+        // Use the receiver's database ID as the external user ID for OneSignal targeting
+        notificationSent = await PushNotificationService.sendCustomThappadNotification(
+            receiverId.toString(), // Use the receiver's database ID as external user ID
+            sender[0].name,
+            title,
+            message || `${title} from ${sender[0].name}`,
+            newThappad[0].id,
+            senderId
+        );
+        
+        console.log(`📊 Notification sent result: ${notificationSent}`);
         
         res.status(200).json({ 
             success: true, 
@@ -448,24 +489,24 @@ router.put('/users/:userId/push-token', async (req: Request, res: Response) => {
     if (!expoPushToken) {
         return res.status(400).json({ 
             success: false, 
-            message: 'Missing FCM token' 
+            message: 'Missing push token' 
         });
     }
     
-    if (!PushNotificationService.validateFCMToken(expoPushToken)) {
+    if (!PushNotificationService.validateOneSignalToken(expoPushToken)) {
         return res.status(400).json({ 
             success: false, 
-            message: 'Invalid FCM token format' 
+            message: 'Invalid OneSignal token format' 
         });
     }
     
     try {
         const db = getDbConnection();
         
-        // Update user's push token
+        // Update user's push token (now OneSignal token)
         await db.update(users)
             .set({ 
-                expoPushToken,
+                expoPushToken, // Now stores OneSignal player ID or external user ID
                 updatedAt: new Date().toISOString()
             })
             .where(eq(users.id, parseInt(userId)));
@@ -478,8 +519,8 @@ router.put('/users/:userId/push-token', async (req: Request, res: Response) => {
         if (existingDevice.length === 0) {
             await db.insert(userDevices).values({
                 userId: parseInt(userId),
-                expoPushToken,
-                deviceInfo: JSON.stringify({ updatedAt: new Date().toISOString() }),
+                expoPushToken, // Now stores OneSignal player ID
+                deviceInfo: JSON.stringify({ updatedAt: new Date().toISOString(), platform: 'OneSignal' }),
                 isActive: 1,
                 createdAt: new Date().toISOString(),
                 updatedAt: new Date().toISOString()
@@ -514,23 +555,18 @@ router.post('/send-notification', async (req: Request, res: Response) => {
     if (!expoPushToken || !title || !body) {
         return res.status(400).json({ 
             success: false, 
-            message: 'Missing required fields: fcmToken, title, body' 
-        });
-    }
-    
-    if (!PushNotificationService.validateFCMToken(expoPushToken)) {
-        return res.status(400).json({ 
-            success: false, 
-            message: 'Invalid FCM token format' 
+            message: 'Missing required fields: expoPushToken, title, body' 
         });
     }
     
     try {
+        console.log(`🧪 Testing notification to external user ID: ${expoPushToken}`);
+        
         const success = await PushNotificationService.sendNotification({
-            token: expoPushToken,
+            externalUserId: expoPushToken, // Use as external user ID (user database ID)
             title,
             body,
-            data: data ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])) : {}
+            data: data || {}
         });
         
         if (success) {
@@ -541,7 +577,7 @@ router.post('/send-notification', async (req: Request, res: Response) => {
         } else {
             res.status(500).json({ 
                 success: false, 
-                message: 'Failed to send notification' 
+                message: 'Failed to send notification - check if user is subscribed to OneSignal' 
             });
         }
     } catch (error) {
@@ -550,6 +586,76 @@ router.post('/send-notification', async (req: Request, res: Response) => {
             success: false, 
             message: 'Error sending notification', 
             error 
+        });
+    }
+});
+
+// Test OneSignal configuration endpoint
+router.get('/test-onesignal', async (req: Request, res: Response) => {
+    try {
+        const result = await PushNotificationService.testConfiguration();
+        
+        if (result.success) {
+            res.status(200).json({
+                success: true,
+                message: 'OneSignal configuration is working correctly',
+                data: result
+            });
+        } else {
+            res.status(500).json({
+                success: false,
+                message: 'OneSignal configuration test failed',
+                error: result.error
+            });
+        }
+    } catch (error) {
+        console.error('Test OneSignal error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error testing OneSignal configuration',
+            error: error instanceof Error ? error.message : String(error)
+        });
+    }
+});
+
+// Test OneSignal with user data endpoint  
+router.get('/test-onesignal-users', async (req: Request, res: Response) => {
+    try {
+        const db = getDbConnection();
+        
+        // Get users with OneSignal tokens
+        const usersWithTokens = await db.select({
+            id: users.id,
+            name: users.name,
+            email: users.email,
+            expoPushToken: users.expoPushToken,
+            createdAt: users.createdAt
+        })
+        .from(users)
+        .where(isNotNull(users.expoPushToken))
+        .limit(10);
+        
+        // Get device records
+        const deviceRecords = await db.select()
+            .from(userDevices)
+            .limit(10);
+            
+        res.status(200).json({
+            success: true,
+            message: 'OneSignal user data retrieved',
+            data: {
+                usersWithTokens: usersWithTokens.length,
+                deviceRecords: deviceRecords.length,
+                users: usersWithTokens,
+                devices: deviceRecords
+            }
+        });
+    } catch (error) {
+        console.error('Test OneSignal users error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error retrieving OneSignal user data',
+            error: error instanceof Error ? error.message : String(error)
         });
     }
 });
@@ -759,10 +865,12 @@ router.post('/friends/request', async (req: Request, res: Response) => {
             createdAt: new Date().toISOString()
         });
         
-        // Send push notification if friend has a push token
+        // Send push notification if friend has a push token (OneSignal)
         if (friend[0].expoPushToken) {
+            console.log(`🔔 Sending friend request notification to user ID ${friendId}`);
+            
             await PushNotificationService.sendNotification({
-                token: friend[0].expoPushToken,
+                externalUserId: friendId.toString(), // Use the friend's database ID as external user ID
                 title: 'Friend Request',
                 body: `${user[0].name} sent you a friend request`,
                 data: {

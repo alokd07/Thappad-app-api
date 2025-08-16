@@ -1,197 +1,215 @@
-import * as admin from 'firebase-admin';
+const OneSignal = require("@onesignal/node-onesignal");
+const { drizzle } = require('drizzle-orm/libsql');
+const { createClient } = require('@libsql/client');
+const { eq, and } = require('drizzle-orm');
+const { users, userDevices } = require('./schema.ts');
 
-// Initialize Firebase Admin SDK if not already initialized
-if (!admin.apps.length) {
-  // In production, use environment variables for Firebase config
-  // For now, using a service account key (should be stored securely)
-  const serviceAccount = {
-    type: "service_account",
-    project_id: process.env.FIREBASE_PROJECT_ID || "your-project-id",
-    private_key_id: process.env.FIREBASE_PRIVATE_KEY_ID || "",
-    private_key: (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, '\n'),
-    client_email: process.env.FIREBASE_CLIENT_EMAIL || "",
-    client_id: process.env.FIREBASE_CLIENT_ID || "",
-    auth_uri: "https://accounts.google.com/o/oauth2/auth",
-    token_uri: "https://oauth2.googleapis.com/token",
-    auth_provider_x509_cert_url: "https://www.googleapis.com/oauth2/v1/certs",
-    client_x509_cert_url: process.env.FIREBASE_CLIENT_CERT_URL || ""
-  };
+const ONESIGNAL_APP_ID = process.env.ONESIGNAL_APP_ID;
+const ONESIGNAL_REST_API_KEY = process.env.ONESIGNAL_REST_API_KEY;
 
-  try {
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount as admin.ServiceAccount),
-    });
-    console.log('Firebase Admin SDK initialized successfully');
-  } catch (error) {
-    console.error('Error initializing Firebase Admin SDK:', error);
-  }
-}
+// Configure OneSignal client
+const configuration = OneSignal.createConfiguration({
+  restApiKey: ONESIGNAL_REST_API_KEY,
+});
+const client = new OneSignal.DefaultApi(configuration);
 
-interface FCMNotificationPayload {
-  token: string;
-  title: string;
-  body: string;
-  data?: Record<string, string>;
-  imageUrl?: string;
-}
+// Database connection helper
+const getDbConnection = () => {
+  const dbClient = createClient({
+    url: process.env.TURSO_DATABASE_URL!,
+    authToken: process.env.TURSO_AUTH_TOKEN!,
+  });
+  return drizzle(dbClient);
+};
 
 interface NotificationData {
-  type: 'thappad' | 'system' | 'reminder';
-  thappadId?: string;
-  senderId?: string;
-  senderName?: string;
-  thappadType?: string;
-  action?: string;
+  externalUserId: string;
+  title: string;
+  body: string;
+  data?: Record<string, any>;
 }
 
-export class PushNotificationService {
-  
-  static async sendNotification(payload: FCMNotificationPayload): Promise<boolean> {
+class PushNotificationService {
+  // Validate OneSignal token format
+  static validateOneSignalToken(token: any): boolean {
+    if (!token || typeof token !== 'string') return false;
+    // OneSignal subscription IDs are typically 36 character UUIDs
+    // External user IDs can be any string, so we'll be more lenient
+    return token.length > 0 && token.length <= 255;
+  }
+
+  // Test OneSignal configuration
+  static async testConfiguration() {
     try {
-      if (!admin.apps.length) {
-        console.error('Firebase Admin SDK not initialized');
+      if (!ONESIGNAL_APP_ID || !ONESIGNAL_REST_API_KEY) {
+        return {
+          success: false,
+          message: 'OneSignal configuration missing. Check ONESIGNAL_APP_ID and ONESIGNAL_REST_API_KEY environment variables.'
+        };
+      }
+
+      // Try to send a test notification to all subscribed users
+      const testNotification = new OneSignal.Notification();
+      testNotification.app_id = ONESIGNAL_APP_ID;
+      testNotification.included_segments = ['Subscribed Users'];
+      testNotification.headings = { en: '🧪 Test Notification' };
+      testNotification.contents = { en: 'OneSignal configuration test successful!' };
+      testNotification.data = { test: true };
+
+      const result = await client.createNotification(testNotification);
+      
+      return {
+        success: true,
+        message: 'OneSignal configuration is working',
+        result: result
+      };
+    } catch (error: any) {
+      console.error('OneSignal test error:', error);
+      return {
+        success: false,
+        message: 'OneSignal configuration test failed',
+        error: error?.message || String(error)
+      };
+    }
+  }
+
+  // Send notification to external user ID (user's database ID)
+  static async sendNotification({ externalUserId, title, body, data = {} }: NotificationData): Promise<boolean> {
+    try {
+      if (!ONESIGNAL_APP_ID || !ONESIGNAL_REST_API_KEY) {
+        console.error('❌ OneSignal not configured properly');
         return false;
       }
 
-      const message: admin.messaging.Message = {
-        token: payload.token,
-        notification: {
-          title: payload.title,
-          body: payload.body,
-          imageUrl: payload.imageUrl,
-        },
-        data: payload.data || {},
-        android: {
-          notification: {
-            channelId: 'thappad-notifications',
-            priority: 'high' as const,
-            defaultSound: true,
-            defaultVibrateTimings: true,
-          },
-        },
-        apns: {
-          payload: {
-            aps: {
-              alert: {
-                title: payload.title,
-                body: payload.body,
-              },
-              sound: 'default',
-              badge: 1,
-            },
-          },
-        },
-      };
+      console.log(`🔔 Sending notification to external user ID: ${externalUserId}`);
 
-      const response = await admin.messaging().send(message);
-      console.log('FCM notification sent successfully:', response);
-      return true;
-    } catch (error) {
-      console.error('Error sending FCM notification:', error);
+      const notification = new OneSignal.Notification();
+      notification.app_id = ONESIGNAL_APP_ID;
+      
+      // Use the correct property name for external user IDs
+      notification.include_external_user_ids = [externalUserId.toString()];
+      
+      notification.headings = { en: title };
+      notification.contents = { en: body };
+      notification.data = data;
+      
+      // Enhanced notification settings
+      notification.priority = 10;
+      notification.android_accent_color = "FF231F7C";
+      notification.android_visibility = 1;
+      notification.android_sound = "default";
+      notification.ios_sound = "default";
+      notification.ios_badge_type = "Increase";
+      notification.ios_badge_count = 1;
+
+      const result = await client.createNotification(notification);
+      
+      if (result && result.id) {
+        console.log(`✅ Notification sent successfully. ID: ${result.id}, Recipients: ${result.recipients || 0}`);
+        return true;
+      } else {
+        console.log('⚠️ Notification sent but no recipients found');
+        return false;
+      }
+    } catch (error: any) {
+      console.error('❌ Error sending OneSignal notification:', error?.message || error);
+      
+      // If external user ID targeting fails, try sending to all subscribed users as fallback
+      if (error?.code === 400 && error?.body?.errors?.includes('You must include which players, segments, or tags you wish to send this notification to.')) {
+        console.log('🔄 Retrying with segment targeting as fallback...');
+        try {
+          const fallbackNotification = new OneSignal.Notification();
+          fallbackNotification.app_id = ONESIGNAL_APP_ID;
+          fallbackNotification.included_segments = ['Subscribed Users'];
+          fallbackNotification.headings = { en: `${title} (Broadcast)` };
+          fallbackNotification.contents = { en: `${body} - Sent to all users as external user ${externalUserId} not found` };
+          fallbackNotification.data = { ...data, fallback: true, originalExternalUserId: externalUserId };
+          
+          const fallbackResult = await client.createNotification(fallbackNotification);
+          console.log(`🔄 Fallback notification sent successfully. ID: ${fallbackResult.id}`);
+          return true;
+        } catch (fallbackError: any) {
+          console.error('❌ Fallback notification also failed:', fallbackError?.message || fallbackError);
+        }
+      }
+      
       return false;
     }
   }
 
-  static async sendThappadNotification(
-    receiverToken: string,
-    senderName: string,
-    thappadType: string,
-    thappadId: number,
-    senderId: number
-  ): Promise<boolean> {
-    const thappadEmojis: Record<string, string> = {
-      slap: '👋',
-      leg: '🦵',
-      mukka: '👊',
-      love: '❤️',
-      xoxo: '😘'
-    };
-
-    const thappadMessages: Record<string, string> = {
-      slap: 'sent you a slap!',
-      leg: 'kicked you!',
-      mukka: 'punched you!',
-      love: 'sent you love!',
-      xoxo: 'sent you kisses!'
-    };
-
-    const emoji = thappadEmojis[thappadType] || '👋';
-    const message = thappadMessages[thappadType] || 'sent you a thappad!';
-
-    const notificationData: Record<string, string> = {
-      type: 'thappad',
-      thappadId: thappadId.toString(),
-      senderId: senderId.toString(),
-      senderName,
-      thappadType,
-      action: 'view_thappad'
-    };
-
-    const payload: FCMNotificationPayload = {
-      token: receiverToken,
-      title: `${emoji} Thappad from ${senderName}`,
-      body: `${senderName} ${message}`,
-      data: notificationData,
-    };
-
-    return await this.sendNotification(payload);
-  }
-
+  // Send custom thappad notification
   static async sendCustomThappadNotification(
-    receiverToken: string,
-    senderName: string,
-    thappadTitle: string,
-    thappadMessage: string,
-    thappadId: number,
+    receiverExternalUserId: string | number, 
+    senderName: string, 
+    title: string, 
+    message: string, 
+    thappadId: number, 
     senderId: number
   ): Promise<boolean> {
-    // Choose appropriate emoji based on title content
-    let emoji = '👋'; // default
-    if (thappadTitle.toLowerCase().includes('love') || thappadTitle.toLowerCase().includes('heart')) {
-      emoji = '❤️';
-    } else if (thappadTitle.toLowerCase().includes('mukka') || thappadTitle.toLowerCase().includes('punch')) {
-      emoji = '👊';
-    } else if (thappadTitle.toLowerCase().includes('laat') || thappadTitle.toLowerCase().includes('kick') || thappadTitle.toLowerCase().includes('leg')) {
-      emoji = '🦵';
-    } else if (thappadTitle.toLowerCase().includes('thappad') || thappadTitle.toLowerCase().includes('slap') || thappadTitle.toLowerCase().includes('crying')) {
-      emoji = '👋';
-    } else if (thappadTitle.toLowerCase().includes('xoxo')) {
-      emoji = '😘';
+    try {
+      console.log(`🎯 Sending thappad notification to user ${receiverExternalUserId}`);
+
+      const notificationData = {
+        type: 'thappad',
+        thappadId: thappadId,
+        senderId: senderId,
+        senderName: senderName,
+        title: title,
+        message: message
+      };
+
+      return await this.sendNotification({
+        externalUserId: receiverExternalUserId.toString(),
+        title: `${senderName} sent you: ${title}`,
+        body: message || `${title} from ${senderName}`,
+        data: notificationData
+      });
+    } catch (error: any) {
+      console.error('❌ Error sending thappad notification:', error);
+      return false;
     }
-
-    const notificationData: Record<string, string> = {
-      type: 'thappad',
-      thappadId: thappadId.toString(),
-      senderId: senderId.toString(),
-      senderName,
-      thappadType: thappadTitle,
-      action: 'view_thappad'
-    };
-
-    const payload: FCMNotificationPayload = {
-      token: receiverToken,
-      title: `${emoji} ${thappadTitle} from ${senderName}`,
-      body: thappadMessage,
-      data: notificationData,
-    };
-
-    return await this.sendNotification(payload);
   }
 
-  static async sendBulkNotifications(payloads: FCMNotificationPayload[]): Promise<boolean[]> {
-    const promises = payloads.map(payload => this.sendNotification(payload));
-    return await Promise.all(promises);
+  // Send notification to all users
+  static async sendToAllUsers(title: string, content: string, data: Record<string, any> = {}): Promise<boolean> {
+    try {
+      if (!ONESIGNAL_APP_ID || !ONESIGNAL_REST_API_KEY) {
+        console.error('❌ OneSignal not configured properly');
+        return false;
+      }
+
+      const notification = new OneSignal.Notification();
+      notification.app_id = ONESIGNAL_APP_ID;
+      notification.included_segments = ['Subscribed Users'];
+      notification.headings = { en: title };
+      notification.contents = { en: content };
+      notification.data = data;
+
+      const result = await client.createNotification(notification);
+      
+      if (result && result.id) {
+        console.log(`✅ Broadcast notification sent successfully. ID: ${result.id}, Recipients: ${result.recipients}`);
+        return true;
+      }
+      return false;
+    } catch (error: any) {
+      console.error('❌ Error sending broadcast notification:', error);
+      return false;
+    }
   }
 
-  static validateFCMToken(token: string): boolean {
-    // FCM tokens are typically long strings
-    return !!(token && token.length > 100);
+  // Legacy methods for backward compatibility
+  static async notify(user: any, title: string, content: string, track?: any): Promise<boolean> {
+    return await this.sendNotification({
+      externalUserId: user.id.toString(),
+      title: title,
+      body: content,
+      data: { track: track }
+    });
   }
 
-  // Legacy method for backward compatibility
-  static validateExpoPushToken(token: string): boolean {
-    // For now, treat as FCM token validation
-    return this.validateFCMToken(token);
+  static async notifyAllUser(users: any, content: string, job: any = null, title: string): Promise<boolean> {
+    return await this.sendToAllUsers(title, content, { job: job });
   }
 }
 
