@@ -2,7 +2,7 @@ const OneSignal = require("@onesignal/node-onesignal");
 const { drizzle } = require('drizzle-orm/libsql');
 const { createClient } = require('@libsql/client');
 const { eq, and } = require('drizzle-orm');
-const { users, userDevices } = require('./schema.ts');
+const { users, userDevices } = require('./schema');
 
 const ONESIGNAL_APP_ID = process.env.ONESIGNAL_APP_ID;
 const ONESIGNAL_REST_API_KEY = process.env.ONESIGNAL_REST_API_KEY;
