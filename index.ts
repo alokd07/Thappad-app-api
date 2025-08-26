@@ -5,6 +5,7 @@ import { drizzle } from 'drizzle-orm/libsql';
 import { createClient } from '@libsql/client';
 import { items } from './src/schema';
 import router from './src/router';
+import { sendNotificationToExternalId } from './src/onesignalClient';
 
 dotenv.config();
 
@@ -39,11 +40,26 @@ const initializeDatabase = async () => {
         name TEXT NOT NULL,
         email TEXT NOT NULL UNIQUE,
         password TEXT NOT NULL,
+        playerId TEXT,
+        oneSignalPlayerId TEXT,
         expoPushToken TEXT,
         createdAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updatedAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
     `);
+
+    // Add missing columns to existing users table if they don't exist
+    try {
+      await client.execute(`ALTER TABLE users ADD COLUMN playerId TEXT;`);
+    } catch (e) {
+      // Column already exists, ignore
+    }
+    
+    try {
+      await client.execute(`ALTER TABLE users ADD COLUMN oneSignalPlayerId TEXT;`);
+    } catch (e) {
+      // Column already exists, ignore
+    }
 
     await client.execute(`
       CREATE TABLE IF NOT EXISTS thappads (
@@ -111,7 +127,7 @@ const initializeDatabase = async () => {
 initializeDatabase().catch(console.error);
 
 // Root route
-app.get('/', (req, res) => {
+app.get('/api', (req, res) => {
   res.json({ 
     message: 'Welcome to the Thappad API!',
     status: 'running',
@@ -120,7 +136,51 @@ app.get('/', (req, res) => {
 });
 
 // Use the router for API routes
-app.use('/api', router);
+app.use('/', router);
+
+app.post('/api2/send-notification', async (req, res) => {
+  try {
+    const { externalId, heading, message, data } = req.body;
+
+    // ✅ Validate required fields
+    if (!externalId || !heading || !message) {
+      return res.status(400).json({
+        success: false,
+        error: "externalId, heading, and message are required",
+      });
+    }
+
+    // ✅ Call OneSignal wrapper/service
+    const resp = await sendNotificationToExternalId(
+      externalId.toString(), // ensure it's string
+      heading,
+      message,
+      data || {}
+    );
+
+    // ✅ Handle response properly
+    if (resp.errors) {
+      return res.status(500).json({
+        success: false,
+        error: resp.errors,
+      });
+    }
+
+    return res.json({
+      success: true,
+      result: resp,
+    });
+
+  } catch (error) {
+    console.error("❌ Error sending notification:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+});
+
 
 // Legacy routes (consider moving these to router)
 app.post('/save', async (req, res) => {
