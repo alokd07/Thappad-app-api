@@ -6,7 +6,13 @@
     "esModuleInterop": true,
     "strict": true,
     "skipLibCheck": true,
-    "outDir": "dist"
+    "outDir": "dist",
+    "resolveJsonModule": true
   },
-  "include": ["src", "api", "drizzle.config.ts", "index.ts"]
+  "include": [
+    "src",
+    "api",
+    "drizzle.config.ts",
+    "index.ts"
+  ]
 }

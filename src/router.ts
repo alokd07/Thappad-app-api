@@ -1,936 +1,415 @@
-import express, { Request, Response } from "express";
-import { createClient } from "@libsql/client";
-import { drizzle } from "drizzle-orm/libsql";
-import { users, thappads, notifications, userDevices, friends } from "./schema";
-import { eq, and, desc, or, ne, isNotNull } from "drizzle-orm";
+import express, { Request } from "express";
+import { FieldValue } from "firebase-admin/firestore";
+import { auth, db } from "./firebase";
 import {
-  sendNotificationToExternalId,
-  sendNotificationToMultipleExternalIds,
-} from "./onesignalClient";
+  DAILY_REWARD,
+  MESSAGE_COST,
+  MESSAGE_TYPES,
+  SIGNUP_BONUS,
+  today,
+} from "./coins";
+import moves from "./moves.json";
+import { authed, HttpError, send, notify, pairId, areFriends } from "./shared";
 
 const router = express.Router();
+const users = db.collection("users");
+const friendships = db.collection("friendships");
+const thappads = db.collection("thappads");
+const notifications = db.collection("notifications");
+const ledger = db.collection("coinTransactions");
 
-// Database connection helper
-const getDbConnection = () => {
-  const client = createClient({
-    url: process.env.TURSO_DATABASE_URL!,
-    authToken: process.env.TURSO_AUTH_TOKEN!,
-  });
-  return drizzle(client);
+const own = (req: Request, uid: string) => {
+  if (req.params.userId !== uid) throw new HttpError(403, "Not allowed");
 };
 
-// REGISTER
-router.post("/register", async (req: Request, res: Response) => {
-  const { name, email, password, oneSignalPlayerId } = req.body;
+const now = () => new Date().toISOString();
 
-  if (!name || !email || !password) {
-    return res.status(400).json({
-      success: false,
-      message: "Missing required fields: name, email, password",
-    });
-  }
-
-  try {
-    const db = getDbConnection();
-
-    // Check if user already exists
-    const existingUser = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, email))
-      .limit(1);
-    if (existingUser.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: "User with this email already exists",
-      });
-    }
-
-    // Create new user
-    const newUser = await db
-      .insert(users)
-      .values({
-        name,
-        email,
-        password,
-        oneSignalPlayerId: oneSignalPlayerId || null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      })
-      .returning();
-
-    console.log(
-      `📝 User ${newUser[0].id} registered with OneSignal player ID: ${oneSignalPlayerId}`
-    );
-    console.log(`📱 Client should call: OneSignal.login("${newUser[0].id}")`);
-
-    res.status(201).json({
-      success: true,
-      message: "User registered successfully",
-      data: newUser[0],
-    });
-  } catch (err) {
-    console.error("Registration error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error registering user",
-      error: err,
-    });
-  }
+const publicUser = (id: string, u: FirebaseFirestore.DocumentData) => ({
+  id,
+  name: u.name,
+  email: u.email,
+  createdAt: u.createdAt,
 });
 
-// LOGIN
-router.post("/login", async (req: Request, res: Response) => {
-  const { email, password, oneSignalPlayerId } = req.body;
-
-  if (!email || !password) {
-    return res.status(400).json({
-      success: false,
-      message: "Missing email or password",
-    });
-  }
-
-  try {
-    const db = getDbConnection();
-
-    const user = await db
-      .select()
-      .from(users)
-      .where(and(eq(users.email, email), eq(users.password, password)))
-      .limit(1);
-
-    if (user.length === 0) {
-      return res.status(401).json({
-        success: false,
-        message: "Invalid email or password",
-      });
-    }
-
-    const updateData: any = { updatedAt: new Date().toISOString() };
-
-    if (oneSignalPlayerId) {
-      updateData.oneSignalPlayerId = oneSignalPlayerId;
-
-      const existingDevice = await db
-        .select()
-        .from(userDevices)
-        .where(eq(userDevices.userId, user[0].id))
-        .limit(1);
-
-      if (existingDevice.length === 0) {
-        await db.insert(userDevices).values({
-          userId: user[0].id,
-          expoPushToken: oneSignalPlayerId,
-          deviceInfo: JSON.stringify({
-            platform: "OneSignal",
-            lastLogin: new Date().toISOString(),
-            externalUserId: user[0].id.toString(),
-          }),
-          isActive: 1,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        });
-      } else {
-        await db
-          .update(userDevices)
-          .set({
-            expoPushToken: oneSignalPlayerId,
-            isActive: 1,
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(userDevices.id, existingDevice[0].id));
-      }
-
-      console.log(
-        `🔄 User ${user[0].id} login - OneSignal player ID updated: ${oneSignalPlayerId}`
-      );
-    }
-
-    await db.update(users).set(updateData).where(eq(users.id, user[0].id));
-
-    const { password: _, ...userWithoutPassword } = user[0];
-    res.status(200).json({
-      success: true,
-      message: "Login successful",
-      data: {
-        ...userWithoutPassword,
-        oneSignalExternalUserId: user[0].id.toString(),
-        oneSignalInstructions:
-          "Call OneSignal.login(userId) on the client after login to link external user ID",
-      },
-    });
-  } catch (err) {
-    console.error("Login error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error logging in",
-      error: err,
-    });
-  }
+const profile = (id: string, u: FirebaseFirestore.DocumentData) => ({
+  ...publicUser(id, u),
+  coins: u.coins,
+  sentCount: u.sentCount || 0,
+  receivedCount: u.receivedCount || 0,
+  canClaimDaily: u.lastDaily !== today(),
 });
 
-// Send Thappad
-router.post("/send-thappad", async (req: Request, res: Response) => {
-  const { senderId, receiverId, title, message, type, imageUrl } = req.body;
-
-  console.log(req.body);
-
-  if (!senderId || !receiverId || !title || !type) {
-    return res.status(400).json({
-      success: false,
-      message: "Missing required fields: senderId, receiverId, title, type",
+// Creates the profile and pays the signup bonus, exactly once per account.
+const ensureProfile = (uid: string, name: string, email: string) =>
+  db.runTransaction(async (tx) => {
+    const ref = users.doc(uid);
+    const snap = await tx.get(ref);
+    if (snap.exists) return profile(uid, snap.data()!);
+    const user = { name, email, coins: SIGNUP_BONUS, createdAt: now() };
+    tx.create(ref, user);
+    tx.create(ledger.doc(), {
+      userId: uid,
+      amount: SIGNUP_BONUS,
+      balance: SIGNUP_BONUS,
+      reason: "signup",
+      createdAt: now(),
     });
-    ``;
-  }
+    return profile(uid, user);
+  });
 
-  if (!["thappad", "laat", "ghoosa", "love", "romance"].includes(type)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid thappad type. Must be: thappad, laat, ghoosa, love, or romance",
-    });
-  }
+const NOTE_MAX = 120;
 
-  try {
-    const db = getDbConnection();
+// The chosen partner, and the latest note from them for the widget.
+const partnerInfo = async (uid: string) => {
+  const me = (await users.doc(uid).get()).data()!;
+  const none = { partner: null, widgetNote: null };
+  if (!me.partnerId || !(await areFriends(uid, me.partnerId))) return none;
+  const them = (await users.doc(me.partnerId).get()).data();
+  if (!them) return none;
+  return {
+    partner: { id: me.partnerId, name: them.name, mutual: them.partnerId === uid },
+    widgetNote: me.widgetNote?.fromId === me.partnerId ? me.widgetNote : null,
+  };
+};
 
-    // Verify sender and receiver exist
-    const [sender, receiver] = await Promise.all([
-      db.select().from(users).where(eq(users.id, senderId)).limit(1),
-      db.select().from(users).where(eq(users.id, receiverId)).limit(1),
-    ]);
-
-    if (sender.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Sender not found",
-      });
-    }
-
-    if (receiver.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Receiver not found",
-      });
-    }
-
-    // Check if users are friends
-    const friendship = await db
-      .select()
-      .from(friends)
-      .where(
-        and(
-          or(
-            and(eq(friends.userId, senderId), eq(friends.friendId, receiverId)),
-            and(eq(friends.userId, receiverId), eq(friends.friendId, senderId))
-          ),
-          eq(friends.status, "accepted")
-        )
-      )
-      .limit(1);
-
-    if (friendship.length === 0) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "You can only send thappads to your friends. Please send a friend request first.",
-      });
-    }
-
-    // Create thappad record
-    const newThappad = await db
-      .insert(thappads)
-      .values({
-        senderId,
-        receiverId,
-        title,
-        message: message || "",
-        type,
-        status: "sent",
-        createdAt: new Date().toISOString(),
-      })
-      .returning();
-
-    // Create notification record
-    await db.insert(notifications).values({
-      userId: receiverId,
-      title: `${sender[0].name} sent you: ${title}`,
-      body: message || `${title} from ${sender[0].name}`,
-      data: JSON.stringify({
-        thappadId: newThappad[0].id,
-        senderId,
-        senderName: sender[0].name,
-        type: "thappad",
-        title,
-        message,
-        imageUrl: imageUrl || null,
-      }),
-      type: "thappad",
-      isRead: 0,
-      createdAt: new Date().toISOString(),
-    });
-
-    const notify = await sendNotificationToExternalId(
-    `user_${receiverId}`,
-      title,
-      message
-    );
-
-    res.status(200).json({
-      success: true,
-      message: "Thappad sent successfully",
-      data: {
-        thappad: newThappad[0],
-        notificationSent: notify,
-        receiverName: receiver[0].name,
-      },
-    });
-  } catch (err) {
-    console.error("Send thappad error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error sending thappad",
-      error: err,
-    });
-  }
-});
-
-// Get user's thappads (sent and received)
-router.get("/thappads/:userId", async (req: Request, res: Response) => {
-  const { userId } = req.params;
-  const { type = "all", limit = "20", offset = "0" } = req.query;
-
-  try {
-    const db = getDbConnection();
-    const userIdInt = parseInt(userId);
-
-    let thappadResults;
-
-    if (type === "received") {
-      thappadResults = await db
-        .select({
-          id: thappads.id,
-          title: thappads.title,
-          message: thappads.message,
-          type: thappads.type,
-          status: thappads.status,
-          createdAt: thappads.createdAt,
-          senderId: thappads.senderId,
-          receiverId: thappads.receiverId,
-        })
-        .from(thappads)
-        .where(eq(thappads.receiverId, userIdInt))
-        .orderBy(desc(thappads.createdAt))
-        .limit(parseInt(limit as string))
-        .offset(parseInt(offset as string));
-    } else if (type === "sent") {
-      thappadResults = await db
-        .select({
-          id: thappads.id,
-          title: thappads.title,
-          message: thappads.message,
-          type: thappads.type,
-          status: thappads.status,
-          createdAt: thappads.createdAt,
-          senderId: thappads.senderId,
-          receiverId: thappads.receiverId,
-        })
-        .from(thappads)
-        .where(eq(thappads.senderId, userIdInt))
-        .orderBy(desc(thappads.createdAt))
-        .limit(parseInt(limit as string))
-        .offset(parseInt(offset as string));
-    } else {
-      thappadResults = await db
-        .select({
-          id: thappads.id,
-          title: thappads.title,
-          message: thappads.message,
-          type: thappads.type,
-          status: thappads.status,
-          createdAt: thappads.createdAt,
-          senderId: thappads.senderId,
-          receiverId: thappads.receiverId,
-        })
-        .from(thappads)
-        .where(
-          or(
-            eq(thappads.senderId, userIdInt),
-            eq(thappads.receiverId, userIdInt)
-          )
-        )
-        .orderBy(desc(thappads.createdAt))
-        .limit(parseInt(limit as string))
-        .offset(parseInt(offset as string));
-    }
-
-    // Get sender info for each thappad
-    const enrichedResults = await Promise.all(
-      thappadResults.map(async (thappad) => {
-        const senderInfo = await db
-          .select({
-            id: users.id,
-            name: users.name,
-            email: users.email,
-          })
-          .from(users)
-          .where(eq(users.id, thappad.senderId))
-          .limit(1);
-
-        return {
-          ...thappad,
-          sender: senderInfo[0] || null,
-        };
-      })
-    );
-
-    res.status(200).json({
-      success: true,
-      data: enrichedResults,
-    });
-  } catch (err) {
-    console.error("Get thappads error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error fetching thappads",
-      error: err,
-    });
-  }
-});
-
-// Get user's notifications
-router.get("/notifications/:userId", async (req: Request, res: Response) => {
-  const { userId } = req.params;
-  const { unreadOnly = "false", limit = "20", offset = "0" } = req.query;
-
-  try {
-    const db = getDbConnection();
-    const userIdInt = parseInt(userId);
-
-    let result;
-
-    if (unreadOnly === "true") {
-      result = await db
-        .select()
-        .from(notifications)
-        .where(
-          and(eq(notifications.userId, userIdInt), eq(notifications.isRead, 0))
-        )
-        .orderBy(desc(notifications.createdAt))
-        .limit(parseInt(limit as string))
-        .offset(parseInt(offset as string));
-    } else {
-      result = await db
-        .select()
-        .from(notifications)
-        .where(eq(notifications.userId, userIdInt))
-        .orderBy(desc(notifications.createdAt))
-        .limit(parseInt(limit as string))
-        .offset(parseInt(offset as string));
-    }
-
-    res.status(200).json({
-      success: true,
-      data: result,
-    });
-  } catch (err) {
-    console.error("Get notifications error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error fetching notifications",
-      error: err,
-    });
-  }
-});
-
-// Mark notification as read
 router.put(
-  "/notifications/:notificationId/read",
-  async (req: Request, res: Response) => {
-    const { notificationId } = req.params;
-
-    try {
-      const db = getDbConnection();
-
-      await db
-        .update(notifications)
-        .set({ isRead: 1 })
-        .where(eq(notifications.id, parseInt(notificationId)));
-
-      res.status(200).json({
-        success: true,
-        message: "Notification marked as read",
-      });
-    } catch (err) {
-      console.error("Mark notification read error:", err);
-      res.status(500).json({
-        success: false,
-        message: "Error marking notification as read",
-        error: err,
-      });
+  "/partner",
+  authed(async (req, _res, uid) => {
+    const partnerId = String(req.body.partnerId || "");
+    if (!partnerId || partnerId === uid || !(await areFriends(uid, partnerId))) {
+      throw new HttpError(403, "Your partner must be one of your friends");
     }
-  }
+    await users.doc(uid).update({ partnerId });
+  })
 );
 
-// Send custom notification (admin/testing)
-router.post("/send-notification", async (req: Request, res: Response) => {
-  const { externalIds, title, body, data } = req.body;
+router.post(
+  "/note",
+  authed(async (req, _res, uid) => {
+    const text = String(req.body.text || "").trim();
+    if (!text || text.length > NOTE_MAX) {
+      throw new HttpError(400, `Write 1 to ${NOTE_MAX} characters`);
+    }
+    const note = await db.runTransaction(async (tx) => {
+      const me = (await tx.get(users.doc(uid))).data();
+      if (!me?.partnerId) throw new HttpError(409, "Choose your partner first");
+      const [partner, friendship] = await tx.getAll(
+        users.doc(me.partnerId),
+        friendships.doc(pairId(uid, me.partnerId))
+      );
+      // Both sides must agree before anything appears on a home screen.
+      if (friendship.data()?.status !== "accepted" || partner.data()?.partnerId !== uid) {
+        throw new HttpError(409, "Your partner hasn't chosen you yet");
+      }
+      const last = partner.data()!.widgetNote;
+      if (last?.fromId === uid && Date.now() - last.at < 2000) {
+        throw new HttpError(429, "Give it a second before sending another");
+      }
+      const next = { fromId: uid, fromName: me.name, text, at: Date.now() };
+      tx.update(partner.ref, { widgetNote: next });
+      return { ...next, to: partner.id };
+    });
+    await notify(note.to, `${note.fromName} left you a note`, note.text, {
+      widgetNote: { to: note.to, from: note.fromName, text: note.text, at: note.at },
+    });
+    return { at: note.at };
+  })
+);
 
-  //append user_ prefix to externalIds
-  const prefixedExternalIds = externalIds.map((id: string) => `user_${id}`);
-
-  console.log(prefixedExternalIds, title, body, data);
-
-  if (!prefixedExternalIds || !title || !body) {
+router.post("/register", async (req, res) => {
+  const { name, email, password } = req.body;
+  if (!name?.trim() || !email || !password || password.length < 6) {
     return res.status(400).json({
       success: false,
-      message: "Missing required fields: externalIds, title, body",
+      message: "Enter a name, email and a password of at least 6 characters",
     });
   }
-
   try {
-    const success = await sendNotificationToMultipleExternalIds(
-      prefixedExternalIds,
-      title,
-      body,
-      data || {}
-    );
+    const account = await auth.createUser({ email, password, displayName: name.trim() });
+    const data = await ensureProfile(account.uid, name.trim(), account.email!);
+    res.status(201).json({ success: true, data });
+  } catch (err: any) {
+    if (err?.code === "auth/email-already-exists") {
+      return res.status(409).json({ success: false, message: "User with this email already exists" });
+    }
+    send(res, err);
+  }
+});
 
-    if (success) {
-      res
-        .status(200)
-        .json({ success: true, message: "Notification sent successfully" });
+router.get(
+  "/me",
+  authed(async (_req, _res, uid) => {
+    const account = await auth.getUser(uid);
+    const email = account.email || "";
+    const me = await ensureProfile(uid, account.displayName || email.split("@")[0], email);
+    return { ...me, ...(await partnerInfo(uid)) };
+  })
+);
+
+router.post(
+  "/coins/daily",
+  authed((_req, _res, uid) =>
+    db.runTransaction(async (tx) => {
+      const ref = users.doc(uid);
+      const user = (await tx.get(ref)).data();
+      if (!user) throw new HttpError(404, "Profile not found");
+      if (user.lastDaily === today()) {
+        throw new HttpError(409, "You already claimed today's Boo Coins");
+      }
+      const coins = user.coins + DAILY_REWARD;
+      tx.update(ref, { coins, lastDaily: today() });
+      tx.create(ledger.doc(), {
+        userId: uid,
+        amount: DAILY_REWARD,
+        balance: coins,
+        reason: "daily",
+        createdAt: now(),
+      });
+      return { coins, reward: DAILY_REWARD };
+    })
+  )
+);
+
+router.post(
+  "/send-thappad",
+  authed(async (req, _res, uid) => {
+    const { receiverId, moveId, type, message, requestId } = req.body;
+    if (!receiverId || !/^[A-Za-z0-9-]{8,64}$/.test(requestId || "")) {
+      throw new HttpError(400, "Missing receiverId or requestId");
+    }
+    if (receiverId === uid) throw new HttpError(400, "You cannot send to yourself");
+
+    // Either a move from the catalog, or a custom message of a given type.
+    let item: { category: string; title: string; body: string; cost: number; image: string | null };
+    if (moveId) {
+      const move = moves.find((m) => m.id === moveId);
+      if (!move) throw new HttpError(400, "Unknown move");
+      item = { ...move, body: move.description };
     } else {
-      res.status(500).json({
-        success: false,
-        message:
-          "Failed to send notification - check if user is logged into OneSignal",
-      });
-    }
-  } catch (error) {
-    console.error("Send notification error:", error);
-    res
-      .status(500)
-      .json({ success: false, message: "Error sending notification", error });
-  }
-});
-
-// Get all users (for finding friends)
-router.get("/users", async (req: Request, res: Response) => {
-  const { search, excludeId } = req.query;
-
-  try {
-    const db = getDbConnection();
-
-    let result;
-
-    if (excludeId) {
-      const excludeIdInt = parseInt(excludeId as string);
-      result = await db
-        .select({
-          id: users.id,
-          name: users.name,
-          email: users.email,
-          createdAt: users.createdAt,
-        })
-        .from(users)
-        .where(ne(users.id, excludeIdInt))
-        .limit(50);
-    } else {
-      result = await db
-        .select({
-          id: users.id,
-          name: users.name,
-          email: users.email,
-          createdAt: users.createdAt,
-        })
-        .from(users)
-        .limit(50);
+      if (!MESSAGE_TYPES.includes(type)) throw new HttpError(400, "Unknown message type");
+      const title = `${type.charAt(0).toUpperCase()}${type.slice(1)} Thappad`;
+      const body = String(message || "").trim().slice(0, 200);
+      item = { category: type, title, body: body || `You received a ${type} thappad!`, cost: MESSAGE_COST, image: null };
     }
 
-    // Simple search filter
-    if (search) {
-      const searchTerm = (search as string).toLowerCase();
-      result = result.filter(
-        (user) =>
-          user.name.toLowerCase().includes(searchTerm) ||
-          user.email.toLowerCase().includes(searchTerm)
+    const thappadRef = thappads.doc(`${uid}_${requestId}`);
+    const result = await db.runTransaction(async (tx) => {
+      const [sender, receiver, friendship, existing] = await tx.getAll(
+        users.doc(uid),
+        users.doc(String(receiverId)),
+        friendships.doc(pairId(uid, String(receiverId))),
+        thappadRef
       );
-    }
+      if (!sender.exists) throw new HttpError(404, "Profile not found");
+      const balance: number = sender.data()!.coins;
+      // A retry of a send that already went through: charge nothing.
+      if (existing.exists) return { coins: balance, cost: existing.data()!.cost, repeat: true };
+      if (!receiver.exists) throw new HttpError(404, "Receiver not found");
+      if (friendship.data()?.status !== "accepted") {
+        throw new HttpError(403, "You can only send thappads to your friends");
+      }
+      if (balance < item.cost) {
+        throw new HttpError(402, `Not enough Boo Coins. You need ${item.cost} and have ${balance}.`);
+      }
+      const coins = balance - item.cost;
+      const createdAt = now();
+      const senderName = sender.data()!.name;
 
-    res.status(200).json({
-      success: true,
-      data: result,
-    });
-  } catch (err) {
-    console.error("Get users error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error fetching users",
-      error: err,
-    });
-  }
-});
-
-// Friend Management Endpoints
-
-// Send friend request
-router.post("/friends/request", async (req: Request, res: Response) => {
-  const { userId, friendId } = req.body;
-
-  if (!userId || !friendId) {
-    return res.status(400).json({
-      success: false,
-      message: "Missing userId or friendId",
-    });
-  }
-
-  if (userId === friendId) {
-    return res.status(400).json({
-      success: false,
-      message: "Cannot send friend request to yourself",
-    });
-  }
-
-  try {
-    const db = getDbConnection();
-
-    // Check if friend request already exists
-    const existingRequest = await db
-      .select()
-      .from(friends)
-      .where(
-        or(
-          and(eq(friends.userId, userId), eq(friends.friendId, friendId)),
-          and(eq(friends.userId, friendId), eq(friends.friendId, userId))
-        )
-      )
-      .limit(1);
-
-    if (existingRequest.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: "Friend request already exists or users are already friends",
+      tx.update(sender.ref, { coins, sentCount: FieldValue.increment(1) });
+      tx.update(receiver.ref, { receivedCount: FieldValue.increment(1) });
+      tx.create(thappadRef, {
+        senderId: uid,
+        receiverId: receiver.id,
+        participants: [uid, receiver.id],
+        title: item.title,
+        message: item.body,
+        type: item.category,
+        cost: item.cost,
+        status: "sent",
+        createdAt,
       });
-    }
-
-    // Verify both users exist
-    const [user, friend] = await Promise.all([
-      db.select().from(users).where(eq(users.id, userId)).limit(1),
-      db.select().from(users).where(eq(users.id, friendId)).limit(1),
-    ]);
-
-    if (user.length === 0 || friend.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
+      tx.create(notifications.doc(), {
+        userId: receiver.id,
+        title: `${senderName} sent you: ${item.title}`,
+        body: item.body,
+        data: JSON.stringify({ senderId: uid, senderName, title: item.title, imageUrl: item.image }),
+        type: "thappad",
+        isRead: 0,
+        createdAt,
       });
-    }
-
-    // Create friend request
-    await db.insert(friends).values({
-      userId,
-      friendId,
-      status: "pending",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      if (item.cost > 0) {
+        tx.create(ledger.doc(), {
+          userId: uid,
+          amount: -item.cost,
+          balance: coins,
+          reason: "send",
+          thappadId: thappadRef.id,
+          createdAt,
+        });
+      }
+      return { coins, cost: item.cost, repeat: false };
     });
 
-    // Create notification for the friend
-    await db.insert(notifications).values({
-      userId: friendId,
-      title: "Friend Request",
-      body: `${user[0].name} sent you a friend request`,
-      data: JSON.stringify({
-        type: "friend_request",
-        userId,
-        userName: user[0].name,
-      }),
-      type: "system",
-      isRead: 0,
-      createdAt: new Date().toISOString(),
-    });
+    if (!result.repeat) await notify(String(receiverId), item.title, item.body);
+    return { coins: result.coins, cost: result.cost };
+  })
+);
 
-    await sendNotificationToExternalId(`user_${friend[0].id}`, "Friend Request", `${user[0].name} sent you a friend request`);
+const page = (req: Request) => Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
+const list = (snap: FirebaseFirestore.QuerySnapshot) =>
+  snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
-    res.status(200).json({
-      success: true,
-      message: "Friend request sent successfully",
-    });
-  } catch (err) {
-    console.error("Send friend request error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error sending friend request",
-      error: err,
-    });
-  }
-});
+router.get(
+  "/thappads/:userId",
+  authed(async (req, _res, uid) => {
+    own(req, uid);
+    const query =
+      req.query.type === "sent"
+        ? thappads.where("senderId", "==", uid)
+        : req.query.type === "received"
+        ? thappads.where("receiverId", "==", uid)
+        : thappads.where("participants", "array-contains", uid);
+    return list(await query.orderBy("createdAt", "desc").limit(page(req)).get());
+  })
+);
 
-// Accept friend request
-router.post("/friends/accept", async (req: Request, res: Response) => {
-  const { requestId } = req.body;
+router.get(
+  "/notifications/:userId",
+  authed(async (req, _res, uid) => {
+    own(req, uid);
+    let query: FirebaseFirestore.Query = notifications.where("userId", "==", uid);
+    if (req.query.unreadOnly === "true") query = query.where("isRead", "==", 0);
+    return list(await query.orderBy("createdAt", "desc").limit(page(req)).get());
+  })
+);
 
-  if (!requestId) {
-    return res.status(400).json({
-      success: false,
-      message: "Missing requestId",
-    });
-  }
+const ownNotification = async (id: string, uid: string) => {
+  const snap = await notifications.doc(id).get();
+  if (snap.data()?.userId !== uid) throw new HttpError(404, "Notification not found");
+  return snap.ref;
+};
 
-  try {
-    const db = getDbConnection();
+router.put(
+  "/notifications/:id/read",
+  authed(async (req, _res, uid) => {
+    await (await ownNotification(req.params.id, uid)).update({ isRead: 1 });
+  })
+);
 
-    // Get the friend request
-    const request = await db
-      .select()
-      .from(friends)
-      .where(eq(friends.id, requestId))
-      .limit(1);
+router.delete(
+  "/notifications/:id",
+  authed(async (req, _res, uid) => {
+    await (await ownNotification(req.params.id, uid)).delete();
+  })
+);
 
-    if (request.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Friend request not found",
-      });
-    }
+router.get(
+  "/users",
+  authed(async (req, _res, uid) => {
+    const term = String(req.query.search || "").toLowerCase();
+    const snap = await users.limit(200).get();
+    return snap.docs
+      .filter((d) => d.id !== uid)
+      .map((d) => publicUser(d.id, d.data()))
+      .filter((u) => !term || u.name.toLowerCase().includes(term) || u.email.toLowerCase().includes(term))
+      .slice(0, 50);
+  })
+);
 
-    if (request[0].status !== "pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Friend request is not pending",
-      });
-    }
-
-    // Update the request status
-    await db
-      .update(friends)
-      .set({
-        status: "accepted",
-        updatedAt: new Date().toISOString(),
-      })
-      .where(eq(friends.id, requestId));
-
-    await sendNotificationToExternalId(`user_${request[0].userId}`, "Friend Request Accepted", `Your friend request has been accepted`);
-
-    res.status(200).json({
-      success: true,
-      message: "Friend request accepted",
-    });
-  } catch (err) {
-    console.error("Accept friend request error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error accepting friend request",
-      error: err,
-    });
-  }
-});
-
-// Get user's friends
-router.get("/friends/:userId", async (req: Request, res: Response) => {
-  const { userId } = req.params;
-
-  try {
-    const db = getDbConnection();
-    const userIdInt = parseInt(userId);
-
-    // Get all accepted friendships where user is either the requester or recipient
-    const friendships = await db
-      .select({
-        id: friends.id,
-        userId: friends.userId,
-        friendId: friends.friendId,
-        status: friends.status,
-        createdAt: friends.createdAt,
-      })
-      .from(friends)
-      .where(
-        and(
-          or(eq(friends.userId, userIdInt), eq(friends.friendId, userIdInt)),
-          eq(friends.status, "accepted")
-        )
+router.post(
+  "/friends/request",
+  authed(async (req, _res, uid) => {
+    const friendId = String(req.body.friendId || "");
+    if (!friendId || friendId === uid) throw new HttpError(400, "Choose someone else to add");
+    const name = await db.runTransaction(async (tx) => {
+      const [me, friend, existing] = await tx.getAll(
+        users.doc(uid),
+        users.doc(friendId),
+        friendships.doc(pairId(uid, friendId))
       );
+      if (!me.exists || !friend.exists) throw new HttpError(404, "User not found");
+      if (existing.exists) throw new HttpError(409, "Friend request already exists");
+      const myName = me.data()!.name;
+      tx.create(existing.ref, {
+        users: [uid, friendId],
+        requestedBy: uid,
+        status: "pending",
+        createdAt: now(),
+      });
+      tx.create(notifications.doc(), {
+        userId: friendId,
+        title: "Friend Request",
+        body: `${myName} sent you a friend request`,
+        data: JSON.stringify({ senderId: uid, senderName: myName }),
+        type: "system",
+        isRead: 0,
+        createdAt: now(),
+      });
+      return myName;
+    });
+    await notify(friendId, "Friend Request", `${name} sent you a friend request`);
+  })
+);
 
-    // Get friend details
-    const friendDetails = await Promise.all(
-      friendships.map(async (friendship) => {
-        const friendUserId =
-          friendship.userId === userIdInt
-            ? friendship.friendId
-            : friendship.userId;
-        const friendUser = await db
-          .select({
-            id: users.id,
-            name: users.name,
-            email: users.email,
-            createdAt: users.createdAt,
-          })
-          .from(users)
-          .where(eq(users.id, friendUserId))
-          .limit(1);
+router.post(
+  "/friends/accept",
+  authed(async (req, _res, uid) => {
+    const ref = friendships.doc(String(req.body.requestId || "-"));
+    const requester = await db.runTransaction(async (tx) => {
+      const data = (await tx.get(ref)).data();
+      // Only the person who received the request can accept it.
+      if (!data || !data.users.includes(uid) || data.requestedBy === uid) {
+        throw new HttpError(404, "Friend request not found");
+      }
+      if (data.status !== "pending") throw new HttpError(400, "Friend request is not pending");
+      tx.update(ref, { status: "accepted" });
+      return data.requestedBy as string;
+    });
+    await notify(requester, "Friend Request Accepted", "Your friend request has been accepted");
+  })
+);
 
-        return friendUser[0];
-      })
+const otherUsers = async (ids: string[]) => {
+  if (!ids.length) return [];
+  const snaps = await db.getAll(...ids.map((id) => users.doc(id)));
+  return snaps.filter((s) => s.exists).map((s) => publicUser(s.id, s.data()!));
+};
+
+const myFriendships = (uid: string) => friendships.where("users", "array-contains", uid).get();
+
+router.get(
+  "/friends/:userId",
+  authed(async (req, _res, uid) => {
+    own(req, uid);
+    const ids = (await myFriendships(uid)).docs
+      .filter((d) => d.data().status === "accepted")
+      .map((d) => d.data().users.find((id: string) => id !== uid));
+    return otherUsers(ids);
+  })
+);
+
+router.get(
+  "/friends/requests/:userId",
+  authed(async (req, _res, uid) => {
+    own(req, uid);
+    const docs = (await myFriendships(uid)).docs.filter(
+      (d) => d.data().status === "pending" && d.data().requestedBy !== uid
     );
+    const requesters = await otherUsers(docs.map((d) => d.data().requestedBy));
+    return docs.map((d) => ({
+      requestId: d.id,
+      requester: requesters.find((u) => u.id === d.data().requestedBy),
+      createdAt: d.data().createdAt,
+    }));
+  })
+);
 
-    res.status(200).json({
-      success: true,
-      data: friendDetails,
-    });
-  } catch (err) {
-    console.error("Get friends error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error fetching friends",
-      error: err,
-    });
-  }
-});
-
-// Get pending friend requests
-router.get("/friends/requests/:userId", async (req: Request, res: Response) => {
-  const { userId } = req.params;
-
-  try {
-    const db = getDbConnection();
-    const userIdInt = parseInt(userId);
-
-    // Get pending requests where user is the recipient
-    const requests = await db
-      .select({
-        id: friends.id,
-        userId: friends.userId,
-        friendId: friends.friendId,
-        status: friends.status,
-        createdAt: friends.createdAt,
-      })
-      .from(friends)
-      .where(
-        and(eq(friends.friendId, userIdInt), eq(friends.status, "pending"))
-      );
-
-    // Get requester details
-    const requestDetails = await Promise.all(
-      requests.map(async (request) => {
-        const requesterUser = await db
-          .select({
-            id: users.id,
-            name: users.name,
-            email: users.email,
-            createdAt: users.createdAt,
-          })
-          .from(users)
-          .where(eq(users.id, request.userId))
-          .limit(1);
-
-        return {
-          requestId: request.id,
-          requester: requesterUser[0],
-          createdAt: request.createdAt,
-        };
-      })
-    );
-
-    res.status(200).json({
-      success: true,
-      data: requestDetails,
-    });
-  } catch (err) {
-    console.error("Get friend requests error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Error fetching friend requests",
-      error: err,
-    });
-  }
-});
-
-// Remove friend
 router.delete(
   "/friends/:userId/:friendId",
-  async (req: Request, res: Response) => {
-    const { userId, friendId } = req.params;
-
-    try {
-      const db = getDbConnection();
-      const userIdInt = parseInt(userId);
-      const friendIdInt = parseInt(friendId);
-
-      // Remove friendship (both directions)
-      await db
-        .delete(friends)
-        .where(
-          or(
-            and(
-              eq(friends.userId, userIdInt),
-              eq(friends.friendId, friendIdInt)
-            ),
-            and(
-              eq(friends.userId, friendIdInt),
-              eq(friends.friendId, userIdInt)
-            )
-          )
-        );
-
-      res.status(200).json({
-        success: true,
-        message: "Friend removed successfully",
-      });
-    } catch (err) {
-      console.error("Remove friend error:", err);
-      res.status(500).json({
-        success: false,
-        message: "Error removing friend",
-        error: err,
-      });
-    }
-  }
-);
-
-// Check if users are friends
-router.get(
-  "/friends/check/:userId/:friendId",
-  async (req: Request, res: Response) => {
-    const { userId, friendId } = req.params;
-
-    try {
-      const db = getDbConnection();
-      const userIdInt = parseInt(userId);
-      const friendIdInt = parseInt(friendId);
-
-      const friendship = await db
-        .select()
-        .from(friends)
-        .where(
-          and(
-            or(
-              and(
-                eq(friends.userId, userIdInt),
-                eq(friends.friendId, friendIdInt)
-              ),
-              and(
-                eq(friends.userId, friendIdInt),
-                eq(friends.friendId, userIdInt)
-              )
-            ),
-            eq(friends.status, "accepted")
-          )
-        )
-        .limit(1);
-
-      res.status(200).json({
-        success: true,
-        areFriends: friendship.length > 0,
-      });
-    } catch (err) {
-      console.error("Check friendship error:", err);
-      res.status(500).json({
-        success: false,
-        message: "Error checking friendship",
-        error: err,
-      });
-    }
-  }
+  authed(async (req, _res, uid) => {
+    own(req, uid);
+    await friendships.doc(pairId(uid, req.params.friendId)).delete();
+  })
 );
 
 export default router;
