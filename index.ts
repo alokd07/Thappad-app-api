@@ -11,6 +11,10 @@ const couple = require("./src/couple").default;
 const app = express();
 app.use(express.json({ limit: "20kb" }));
 app.use(cors());
+app.use((req, res, next) => {
+  res.on("finish", () => console.log(`${req.method} ${req.originalUrl} ${res.statusCode}`));
+  next();
+});
 
 app.get("/api", (_req, res) => {
   res.json({ message: "Welcome to the Boop API!", status: "running" });
